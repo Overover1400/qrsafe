@@ -129,6 +129,12 @@ class _ErrorInterceptor extends Interceptor {
       case DioExceptionType.connectionTimeout:
       case DioExceptionType.sendTimeout:
       case DioExceptionType.receiveTimeout:
+      // Added by dio 5.10: the response arrived but decoding it ran past the
+      // deadline. It is still "this took too long", so it reads the same to
+      // the user. The switch is exhaustive on purpose - a new dio release
+      // that adds a type fails the build here rather than silently falling
+      // into whatever branch came last.
+      case DioExceptionType.transformTimeout:
         return const NetworkException('The connection timed out. Try again.');
       case DioExceptionType.connectionError:
         return const NetworkException(

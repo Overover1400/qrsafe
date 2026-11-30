@@ -1,0 +1,220 @@
+name: Build iOS
+
+# Adapted from the Semicolon apple-upload-kit template. Differences from the
+# Dial98 original, and why:
+#   * working directory is mobile/, not flutter_app/
+#   * Flutter is pinned to 3.44.0 to match the Android job and the server
+#   * no Firebase: QRSafe has none, so those steps and their dart-define are gone
+#   * API_BASE_URL and APP_VERSION are baked in exactly as the Android job does
+#     them - without API_BASE_URL the app would ship pointing at the emulator
+#   * no artifact upload: in the kit it fails on every run because the storage
+#     quota is full, which makes a perfectly good run show as "failure". The
+#     IPA is already in TestFlight; a red tick that means nothing is worse
+#     than no tick.
+#
+# Manual only. This repo is public, so macOS runners are free here - but an
+# iOS build is slow and only wanted when something is actually going to Apple.
+#
+# Secrets it looks for (all six, or it builds unsigned):
+#   IOS_DIST_CERT_P12        base64 of the Apple Distribution .p12
+#   IOS_DIST_CERT_PASSWORD   the password that .p12 was exported with
+#   IOS_PROVISIONING_PROFILE base64 of QRSafe's App Store .mobileprovision
+#   APPSTORE_ISSUER_ID       App Store Connect API issuer (a UUID)
+#   APPSTORE_KEY_ID          App Store Connect API key id
+#   APPSTORE_PRIVATE_KEY     contents of AuthKey_XXXX.p8, newlines intact
+
+on:
+  workflow_dispatch:
+    inputs:
+      upload_to_testflight:
+        description: 'Upload to TestFlight (requires signing secrets)'
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          # Pinned to the same version the Android job and the server use. A
+          # floating channel lets unrelated toolchain drift break a build that
+          # nobody touched.
+          flutter-version: '3.44.0'
+          channel: stable
+          cache: true
+
+      # One place decides signed vs unsigned, so every later step agrees.
+      # Requiring all six fails here, with a readable message, instead of deep
+      # inside xcodebuild.
+      - name: Decide whether we can sign
+        id: mode
+        env:
+          CERT: ${{ secrets.IOS_DIST_CERT_P12 }}
+          CERT_PW: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          ISSUER: ${{ secrets.APPSTORE_ISSUER_ID }}
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+        run: |
+          if [ -n "$CERT" ] && [ -n "$CERT_PW" ] && [ -n "$PROFILE" ] \
+             && [ -n "$ISSUER" ] && [ -n "$KEY_ID" ] && [ -n "$KEY" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets present - will produce a signed IPA."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::No signing secrets - building unsigned. This cannot be installed on a device."
+          fi
+
+      - name: Read the app version
+        id: version
+        run: |
+          version=$(sed -n 's/^version: *//p' pubspec.yaml | head -1)
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+          echo "App version: $version"
+
+      - name: Pub get
+        run: flutter pub get
+
+      # Its own step: a CocoaPods failure is the commonest way an iOS build
+      # dies and is always a dependency problem, never a code one.
+      - name: Pod install
+        working-directory: mobile/ios
+        run: pod install --repo-update
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run tests
+        run: flutter test
+
+      # ---------------------------------------------------------------- signing
+      # The certificate goes into a throwaway keychain, not the login one.
+      - name: Install certificate and provisioning profile
+        if: steps.mode.outputs.signed == 'true'
+        env:
+          CERT: ${{ secrets.IOS_DIST_CERT_P12 }}
+          CERT_PW: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+          PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+        run: |
+          CERT_PATH=$RUNNER_TEMP/dist.p12
+          PROFILE_PATH=$RUNNER_TEMP/profile.mobileprovision
+          KEYCHAIN=$RUNNER_TEMP/build.keychain
+          KEYCHAIN_PW=$(uuidgen)
+
+          echo -n "$CERT" | base64 --decode -o "$CERT_PATH"
+          echo -n "$PROFILE" | base64 --decode -o "$PROFILE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "$CERT_PW" -A \
+            -t cert -f pkcs12 -k "$KEYCHAIN"
+          # Without this, codesign blocks on a GUI prompt that never comes.
+          security set-key-partition-list -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN" login.keychain
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp "$PROFILE_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/
+
+          echo "Installed signing identities:"
+          security find-identity -v -p codesigning "$KEYCHAIN" | sed 's/[0-9A-F]\{40\}/<hash>/'
+
+      # ------------------------------------------------------------- the build
+      # CFBundleVersion is the RUN NUMBER, not the Android version code and not
+      # the +N in pubspec. Run 4 is Apple build 4. Looking for the pubspec
+      # number in App Store Connect finds nothing.
+      - name: Build iOS (unsigned)
+        if: steps.mode.outputs.signed != 'true'
+        run: >
+          flutter build ios --release --no-codesign
+          --build-number=${{ github.run_number }}
+          --dart-define=API_BASE_URL=https://api.qrsafe.flemby.com
+          --dart-define=APP_VERSION=${{ steps.version.outputs.value }}
+
+      - name: Build and archive iOS (signed)
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          flutter build ipa --release \
+            --build-number=${{ github.run_number }} \
+            --dart-define=API_BASE_URL=https://api.qrsafe.flemby.com \
+            --dart-define=APP_VERSION=${{ steps.version.outputs.value }} \
+            --export-options-plist=ios/ExportOptions.plist
+
+      # Proves the purpose strings and the deep-link scheme survived into the
+      # BUILT bundle, not just the source plist. Apple rejects a missing
+      # purpose string at PROCESSING (ITMS-90683) - by email, hours after a
+      # green build - for any protected API the binary references, called or
+      # not. mobile_scanner and cunning_document_scanner reference the camera;
+      # image_picker references the photo library.
+      - name: Verify Info.plist made it into the bundle
+        run: |
+          if [ "${{ steps.mode.outputs.signed }}" = "true" ]; then
+            APP=$(find build/ios/archive -name '*.app' -maxdepth 4 | head -1)
+          else
+            APP=build/ios/iphoneos/Runner.app
+          fi
+          test -d "$APP" || { echo "::error::no .app produced (looked in $APP)"; exit 1; }
+          echo "inspecting $APP"
+          PLIST="$APP/Info.plist"
+          for key in NSCameraUsageDescription NSPhotoLibraryUsageDescription \
+                     NSPhotoLibraryAddUsageDescription; do
+            if /usr/libexec/PlistBuddy -c "Print :$key" "$PLIST" >/dev/null 2>&1; then
+              echo "ok   $key"
+            else
+              echo "::error::$key missing from the built Info.plist"; exit 1
+            fi
+          done
+          # Google sign-in returns through qrsafe://auth. Without the scheme in
+          # the bundle the browser has nowhere to come back to and sign-in
+          # silently never completes.
+          if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" "$PLIST" 2>/dev/null | grep -q '^qrsafe$'; then
+            echo "ok   qrsafe:// URL scheme"
+          else
+            echo "::error::the qrsafe:// URL scheme is not in the built bundle"; exit 1
+          fi
+          echo "ok   bundle id: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")"
+          echo "ok   version:   $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST") build $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+
+      # --------------------------------------------------------- to TestFlight
+      - name: Upload to TestFlight
+        if: >
+          steps.mode.outputs.signed == 'true' &&
+          (github.event_name != 'workflow_dispatch' || inputs.upload_to_testflight)
+        env:
+          ISSUER: ${{ secrets.APPSTORE_ISSUER_ID }}
+          KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+        run: |
+          IPA=$(find build/ios/ipa -name '*.ipa' | head -1)
+          test -n "$IPA" || { echo "::error::no .ipa produced"; exit 1; }
+          echo "uploading $(basename "$IPA")"
+
+          # altool looks for the key in fixed locations rather than taking a
+          # path, so it has to be on disk under this exact name.
+          mkdir -p ~/private_keys
+          printf '%s' "$KEY" > ~/private_keys/AuthKey_${KEY_ID}.p8
+
+          # Validate first: the message is far clearer than the email Apple
+          # sends an hour after a bad upload.
+          xcrun altool --validate-app -f "$IPA" -t ios \
+            --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$KEY_ID" --apiIssuer "$ISSUER"
+
+          rm -f ~/private_keys/AuthKey_${KEY_ID}.p8
+          echo "::notice::Uploaded. A green run is not Apple acceptance - check processingState with tools/asc-builds.py."
+
+      # Runs even on failure so a broken job never leaves a keychain holding
+      # the distribution certificate behind.
+      - name: Clean up keychain
+        if: always() && steps.mode.outputs.signed == 'true'
+        run: security delete-keychain $RUNNER_TEMP/build.keychain || true

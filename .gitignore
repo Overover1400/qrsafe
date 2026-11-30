@@ -6,7 +6,18 @@ mobile/.packages
 mobile/build/
 mobile/.pub-cache/
 mobile/.pub/
-mobile/ios/
+# mobile/ios/ used to be ignored wholesale, from when this was an
+# Android-only app. The iOS project is real now and must be committed -
+# CI builds it on a macOS runner and cannot regenerate the bundle id,
+# the purpose strings or ExportOptions.plist. mobile/ios/.gitignore
+# (Flutter's own) keeps Pods/ and the build junk out.
+mobile/ios/Pods/
+mobile/ios/.symlinks/
+mobile/ios/Flutter/Flutter.framework
+mobile/ios/Flutter/Flutter.podspec
+mobile/ios/Flutter/flutter_export_environment.sh
+mobile/ios/Flutter/Generated.xcconfig
+mobile/ios/Runner/GeneratedPluginRegistrant.*
 mobile/macos/
 mobile/linux/
 mobile/windows/
